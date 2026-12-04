@@ -287,9 +287,10 @@ public final class OcrEngine {
                     choice.label = character - '0';
                     numericVotes++;
                 }
-                if (choice.alphabetic || choice.numeric) {
-                    line = marker.group(2).trim();
-                }
+                // All detected checkbox rows have their option index inferred
+                // from alignment. Remove the OCR marker even when it looks
+                // like "Ч." or "п." instead of the correct Latin d./h.
+                line = marker.group(2).trim();
             }
             choice.text = normalizeSubtypeCodes(line);
             choices.add(choice);
@@ -414,7 +415,74 @@ public final class OcrEngine {
             found.appendReplacement(output, Matcher.quoteReplacement(subtype));
         }
         found.appendTail(output);
-        return output.toString().replaceAll("(?iu)\\b(род)\\s*([СC])(?=$|\\W)", "$1 $2");
+        String normalized = output.toString().replaceAll("(?iu)\\b(род)\\s*([СC])(?=$|\\W)", "$1 $2");
+        return normalizeScientificAbbreviations(normalized);
+    }
+
+    /**
+     * OCR models trained on Russian and English often disagree about short
+     * scientific abbreviations embedded within Cyrillic prose. We normalize
+     * ONLY short, near-exact codes following a chemistry/biochemistry cue.
+     * This does not rewrite ordinary words or infer the medical answer.
+     *
+     * Examples:
+     *   образования МО    -> образования NO
+     *   образования РСЕ   -> образования PGE
+     *   образования LAM®  -> образования цАМФ
+     *   образования ЦАМФ  -> образования цАМФ
+     */
+    private static final Pattern SCIENTIFIC_CONTEXT = Pattern.compile(
+            "(?iu)(\\b(?:образовани(?:я|е|ю)|выработк(?:и|а)|синтез(?:а|е)|концентраци(?:и|я))\\s+)"
+            + "([\\p{L}\\p{N}®]{2,7})(?=$|[\\s.,;:!?])");
+
+    private static String normalizeScientificAbbreviations(String line) {
+        Matcher found = SCIENTIFIC_CONTEXT.matcher(line);
+        StringBuffer result = new StringBuffer();
+        while (found.find()) {
+            String corrected = correctScientificCode(found.group(2));
+            found.appendReplacement(result,
+                    Matcher.quoteReplacement(found.group(1) + corrected));
+        }
+        found.appendTail(result);
+        return result.toString();
+    }
+
+    private static String correctScientificCode(String token) {
+        String letters = latinShapedCode(token);
+        if (letters.equals("NO") || letters.equals("MO")
+                || letters.equals("N0") || letters.equals("M0")) {
+            return "NO";
+        }
+        if (letters.equals("PGE") || letters.equals("PCE")
+                || letters.equals("P6E")) {
+            return "PGE";
+        }
+        if (letters.equals("CAMF") || letters.equals("LAMF")
+                || letters.equals("CAM®") || letters.equals("LAM®")
+                || letters.equals("CAMР") || letters.equals("LAMР")) {
+            return "цАМФ";
+        }
+        return token;
+    }
+
+    private static String latinShapedCode(String token) {
+        StringBuilder converted = new StringBuilder();
+        for (int i = 0; i < token.length(); i++) {
+            char c = Character.toUpperCase(token.charAt(i));
+            switch (c) {
+                case 'М': converted.append('M'); break;
+                case 'О': converted.append('O'); break;
+                case 'Н': converted.append('H'); break;
+                case 'Р': case 'П': converted.append('P'); break;
+                case 'С': case 'Ц': converted.append('C'); break;
+                case 'Е': converted.append('E'); break;
+                case 'А': converted.append('A'); break;
+                case 'Ф': converted.append('F'); break;
+                case 'Л': converted.append('L'); break;
+                default: converted.append(c);
+            }
+        }
+        return converted.toString();
     }
 
     private static char subtypeDigit(char ch) {
