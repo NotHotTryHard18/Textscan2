@@ -48,17 +48,23 @@ public final class OcrEngine {
         Bitmap cut = Bitmap.createBitmap(image, safe.left, safe.top,
                 safe.width(), safe.height());
         TessBaseAPI tess = new TessBaseAPI();
+        TessBaseAPI latin = new TessBaseAPI();
         try {
             File home = new File(context.getFilesDir(), "tesseract");
             if (!tess.init(home.getAbsolutePath(), "rus+eng")) {
                 throw new IOException("Не удалось загрузить языковые модели распознавания.");
             }
+            // A second on-device OCR pass uses only English glyphs. It does
+            // not replace Russian text; it only helps resolve mixed short
+            // formula tokens and ambiguous digits where the reads agree.
+            boolean latinReady = latin.init(home.getAbsolutePath(), "eng");
+            TessBaseAPI secondPass = latinReady ? latin : null;
 
             // Checkbox centers provide reliable option row positions even when
             // Tesseract misreads their labels (d -> 9 or 4, c -> Cyrillic с).
             ArrayList<Rect> rows = findAlignedCheckboxes(cut);
             if (rows.size() >= 2) {
-                String reconstructed = recognizeCheckboxForm(tess, cut, rows);
+                String reconstructed = recognizeCheckboxForm(tess, secondPass, cut, rows);
                 if (!reconstructed.isEmpty()) return reconstructed;
             }
 
@@ -82,6 +88,11 @@ public final class OcrEngine {
                 tess.setImage(working);
                 String text = tess.getUTF8Text();
                 if (text == null) return "";
+                if (MixedScriptOcr.mayContainAmbiguity(text)) {
+                    String latinText = readSecondPass(secondPass, working,
+                            tess.getPageSegMode());
+                    text = MixedScriptOcr.refine(text, latinText);
+                }
                 return normalizeSubtypeCodes(formatRecognizedText(text, cleaned.checkboxCount));
             } finally {
                 if (scaled != null && !scaled.isRecycled()) scaled.recycle();
@@ -91,7 +102,21 @@ public final class OcrEngine {
             }
         } finally {
             tess.recycle();
+            latin.recycle();
             if (!cut.isRecycled()) cut.recycle();
+        }
+    }
+
+    /** Extra OCR pass only when short codes/digits may be ambiguous. */
+    private static String readSecondPass(TessBaseAPI latin, Bitmap image, int mode) {
+        if (latin == null) return "";
+        latin.setPageSegMode(mode);
+        latin.setImage(image);
+        try {
+            String value = latin.getUTF8Text();
+            return value == null ? "" : value;
+        } finally {
+            latin.clear();
         }
     }
 
@@ -237,7 +262,7 @@ public final class OcrEngine {
     }
 
     private static String recognizeCheckboxForm(
-            TessBaseAPI tess, Bitmap image, ArrayList<Rect> boxes) {
+            TessBaseAPI tess, TessBaseAPI latin, Bitmap image, ArrayList<Rect> boxes) {
         int width = image.getWidth(), height = image.getHeight();
         Rect firstBox = boxes.get(0);
         int firstCenter = firstBox.centerY();
@@ -248,7 +273,7 @@ public final class OcrEngine {
 
         String heading = "";
         if (headerBottom > 25) {
-            heading = readRegion(tess, image, 0, 0, width,
+            heading = readRegion(tess, latin, image, 0, 0, width,
                     headerBottom, TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK);
             heading = joinWrappedLines(heading);
         }
@@ -269,7 +294,7 @@ public final class OcrEngine {
                         (int) (lastGap * .75f)));
             }
             int left = Math.min(width - 1, box.right + Math.max(4, box.width() / 9));
-            String line = readRegion(tess, image, left,
+            String line = readRegion(tess, latin, image, left,
                     Math.max(0, top), width, Math.min(height, bottom),
                     TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK);
             Choice choice = new Choice();
@@ -364,7 +389,7 @@ public final class OcrEngine {
     }
 
     /** Crop each answer independently so checkbox glyphs never reach OCR. */
-    private static String readRegion(TessBaseAPI tess, Bitmap image,
+    private static String readRegion(TessBaseAPI tess, TessBaseAPI latin, Bitmap image,
                                      int left, int top, int right, int bottom, int mode) {
         if (right - left < 12 || bottom - top < 12) return "";
         Bitmap region = Bitmap.createBitmap(image, left, top, right - left, bottom - top);
@@ -385,7 +410,12 @@ public final class OcrEngine {
             tess.setImage(prepared);
             String result = tess.getUTF8Text();
             tess.clear();
-            return result == null ? "" : result;
+            if (result == null) return "";
+            if (MixedScriptOcr.mayContainAmbiguity(result)) {
+                String alternative = readSecondPass(latin, prepared, mode);
+                return MixedScriptOcr.refine(result, alternative);
+            }
+            return result;
         } finally {
             if (scaled != null) scaled.recycle();
             region.recycle();
@@ -416,7 +446,9 @@ public final class OcrEngine {
         }
         found.appendTail(output);
         String normalized = output.toString().replaceAll("(?iu)\\b(род)\\s*([СC])(?=$|\\W)", "$1 $2");
-        return normalizeScientificAbbreviations(normalized);
+        // Generic ambiguities are resolved by MixedScriptOcr using the
+        // second OCR model, not an expanding list of memorized quiz words.
+        return normalized;
     }
 
     /**
