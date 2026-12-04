@@ -22,6 +22,7 @@ import android.widget.TextView;
  */
 public class OverlayLauncherActivity extends Activity {
     private TextView status;
+    private TextView activateButton;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -46,12 +47,18 @@ public class OverlayLauncherActivity extends Activity {
         statusParams.topMargin = dp(28);
         root.addView(status, statusParams);
 
-        TextView activate = button("Включить плавающую кнопку", 0xFF2563EB);
-        root.addView(activate, spaced(18));
-        activate.setOnClickListener(v -> {
+        activateButton = button("Включить плавающую кнопку", 0xFF2563EB);
+        root.addView(activateButton, spaced(18));
+        activateButton.setOnClickListener(v -> {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 status.setText("Для функции поверх экрана нужен Android 11 или новее.");
+            } else if (ScreenOcrService.isConnected()) {
+                ScreenOcrService.restoreBubble();
+                status.setText("Восстанавливаем плавающую кнопку…");
+                status.postDelayed(this::refreshStatus, 450);
             } else {
+                // Android alone can reconnect an accessibility service.
+                // Ask the user to toggle it off/on if enabled but inactive.
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             }
         });
@@ -76,17 +83,44 @@ public class OverlayLauncherActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                && ScreenOcrService.isConnected()) {
+            // Recover overlays lost after the app/background was restarted.
+            ScreenOcrService.restoreBubble();
+        }
+        refreshStatus();
         if (status != null) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                status.setText("Для захвата экрана требуется Android 11+");
+            status.postDelayed(this::refreshStatus, 600);
+        }
+    }
+
+    private void refreshStatus() {
+        if (status == null || activateButton == null || isFinishing()) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            status.setText("Для захвата экрана требуется Android 11 или новее");
+            activateButton.setText("Функция недоступна на этой версии Android");
+            return;
+        }
+        String enabled = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        String component = new ComponentName(this, ScreenOcrService.class).flattenToString();
+        boolean permissionEnabled = enabled != null
+                && (enabled.contains(component) || enabled.contains("io.github.phototext/.ScreenOcrService"));
+
+        if (ScreenOcrService.isConnected()) {
+            if (ScreenOcrService.isBubbleShown()) {
+                status.setText("● Служба работает, плавающая кнопка показана");
             } else {
-                String enabled = Settings.Secure.getString(getContentResolver(),
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                String component = new ComponentName(this, ScreenOcrService.class).flattenToString();
-                boolean running = enabled != null
-                        && (enabled.contains(component) || enabled.contains("io.github.phototext/.ScreenOcrService"));
-                status.setText(running ? "● Плавающая кнопка включена" : "○ Служба ещё не включена");
+                status.setText("● Служба работает, кнопку можно восстановить");
             }
+            activateButton.setText("Восстановить плавающую кнопку");
+        } else if (permissionEnabled) {
+            status.setText("⚠ Разрешение включено, но служба Android не работает. "
+                    + "Отключите и снова включите её в специальных возможностях.");
+            activateButton.setText("Перезапустить службу в настройках");
+        } else {
+            status.setText("○ Служба специальных возможностей выключена");
+            activateButton.setText("Включить плавающую кнопку");
         }
     }
 
