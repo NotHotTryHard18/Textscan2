@@ -100,6 +100,15 @@ public final class MixedScriptOcr {
     private static boolean isSaferAlternative(String base, String alt, String previous) {
         if (base.equals(alt)) return false;
         if (base.matches("\\d+(?:[.,]\\d+)?")) return false;
+        // An alternate OCR result must not turn an ALREADY correctly read
+        // numeric slot into a letter: H1N1 must not become HIN1.
+        int baseDigits = digitCount(base), altDigits = digitCount(alt);
+        boolean initialCodeRepair = base.length() >= 2 && alt.length() >= 2
+                && Character.isDigit(base.charAt(0))
+                && Character.isLetter(base.charAt(1))
+                && Character.isLetter(alt.charAt(0))
+                && altDigits >= 1;
+        if (altDigits < baseDigits && !initialCodeRepair) return false;
         // Never replace normal Russian abbreviations without both strong
         // visual similarity and a scientific-code context.
         if (allCyrillic(base)) {
@@ -225,6 +234,13 @@ public final class MixedScriptOcr {
         for (int i = 0; i < core.length(); i++)
             if (Character.isUpperCase(core.charAt(i))) upper++;
         return upper >= 2;
+    }
+
+    private static int digitCount(String text) {
+        int count = 0;
+        for (int i = 0; i < text.length(); i++)
+            if (Character.isDigit(text.charAt(i))) count++;
+        return count;
     }
 
     private static boolean containsDigit(String text) {
