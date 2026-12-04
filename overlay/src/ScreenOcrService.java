@@ -30,6 +30,7 @@ import java.util.concurrent.Executors;
  * Only takes a screenshot following the user's tap on the visible button.
  */
 public class ScreenOcrService extends AccessibilityService {
+    private static volatile ScreenOcrService activeInstance;
     private WindowManager windowManager;
     private WindowManager.LayoutParams bubbleParams;
     private TextView bubble;
@@ -43,12 +44,54 @@ public class ScreenOcrService extends AccessibilityService {
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        destroyed = false;
+        activeInstance = this;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         showBubble();
     }
 
+    /** Settings may show this service as enabled even when Android has stopped it. */
+    public static boolean isConnected() {
+        ScreenOcrService service = activeInstance;
+        return service != null && !service.destroyed && service.windowManager != null;
+    }
+
+    public static boolean isBubbleShown() {
+        ScreenOcrService service = activeInstance;
+        return service != null && !service.destroyed
+                && service.bubble != null
+                && service.bubble.isAttachedToWindow()
+                && service.bubble.getVisibility() == View.VISIBLE;
+    }
+
+    /** Explicitly invoked on each launcher visit or from the Restore button. */
+    public static void restoreBubble() {
+        ScreenOcrService service = activeInstance;
+        if (service != null && !service.destroyed) {
+            service.main.post(() -> {
+                if (service.destroyed || service.capturing || service.selector != null) return;
+                // Reattach even if WindowManager still reports an old invisible view.
+                service.hideBubble();
+                service.showBubble();
+            });
+        }
+    }
+
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Intentionally unused: this service never reads any application's UI tree.
+        // Do not read the user's UI tree or accessibility event content.
+        // On some devices Android detaches the accessibility overlay while the
+        // service is still connected; repair that when the foreground window changes.
+        if (event != null
+                && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && !destroyed && !capturing && selector == null && !recognizing) {
+            main.post(() -> {
+                if (destroyed || capturing || selector != null || recognizing) return;
+                if (bubble == null || !bubble.isAttachedToWindow()) {
+                    hideBubble();
+                    showBubble();
+                }
+            });
+        }
     }
 
     @Override public void onInterrupt() {
@@ -78,8 +121,10 @@ public class ScreenOcrService extends AccessibilityService {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         bubbleParams.gravity = Gravity.TOP | Gravity.RIGHT;
-        bubbleParams.x = dp(12);
-        bubbleParams.y = dp(150);
+        bubbleParams.x = getSharedPreferences("floating_button", MODE_PRIVATE)
+                .getInt("x", dp(12));
+        bubbleParams.y = getSharedPreferences("floating_button", MODE_PRIVATE)
+                .getInt("y", dp(150));
 
         view.setOnTouchListener(new View.OnTouchListener() {
             private float downX, downY;
@@ -108,7 +153,14 @@ public class ScreenOcrService extends AccessibilityService {
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (!dragged) startCapture();
+                        if (!dragged) {
+                            startCapture();
+                        } else {
+                            getSharedPreferences("floating_button", MODE_PRIVATE).edit()
+                                    .putInt("x", bubbleParams.x)
+                                    .putInt("y", bubbleParams.y)
+                                    .apply();
+                        }
                         return true;
                     default:
                         return true;
@@ -276,6 +328,7 @@ public class ScreenOcrService extends AccessibilityService {
 
     @Override public void onDestroy() {
         destroyed = true;
+        if (activeInstance == this) activeInstance = null;
         main.removeCallbacksAndMessages(null);
         closeSelector();
         hideBubble();
