@@ -3,6 +3,7 @@ package io.github.phototext;
 import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.net.Uri;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -23,6 +24,7 @@ import android.widget.TextView;
 public class OverlayLauncherActivity extends Activity {
     private TextView status;
     private TextView activateButton;
+    private TextView keepAliveButton;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -63,6 +65,27 @@ public class OverlayLauncherActivity extends Activity {
             }
         });
 
+        keepAliveButton = button("Поддерживать кнопку в фоне", 0xFF116C63);
+        root.addView(keepAliveButton, spaced(12));
+        keepAliveButton.setOnClickListener(v -> {
+            if (KeepAliveService.isEnabled(this)) {
+                KeepAliveService.disable(this);
+            } else {
+                // Starts a visible foreground notification from the user's tap.
+                KeepAliveService.enable(this);
+            }
+            refreshStatus();
+            status.postDelayed(this::refreshStatus, 600);
+        });
+
+        TextView batterySettings = button("Батарея и автозапуск (настройки)", 0xFF243550);
+        root.addView(batterySettings, spaced(12));
+        batterySettings.setOnClickListener(v -> {
+            Intent settings = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            settings.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(settings);
+        });
+
         TextView photo = button("Распознать текст с фотографии", 0xFF243550);
         root.addView(photo, spaced(12));
         photo.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
@@ -73,7 +96,7 @@ public class OverlayLauncherActivity extends Activity {
             + "2. Появится синяя кнопка в правой части экрана. Её можно перетаскивать.\n\n"
             + "3. Откройте любое приложение и нажмите на кнопку.\n\n"
             + "4. Обведите нужный текст одним пальцем. При отпускании пальца он распознаётся и копируется.\n\n"
-            + "5. Для отключения вернитесь в «Специальные возможности» и выключите службу.\n\n"
+            + "5. Чтобы уменьшить вероятность остановки, включите постоянную работу в фоне. На Xiaomi/Redmi разрешите автозапуск и режим батареи «Без ограничений». Для полного отключения выключите службу в специальных возможностях.\n\n"
             + "Распознавание выполняется на телефоне. Снимки не отправляются в интернет. "
             + "Защищённые экраны (например, некоторые банковские приложения) недоступны.",
             14, 0xFFD4DFF1, false);
@@ -83,6 +106,11 @@ public class OverlayLauncherActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (KeepAliveService.isEnabled(this)) {
+            // Foreground Activity is allowed to restart the opt-in sticky
+            // foreground service without another accessibility permission prompt.
+            KeepAliveService.startIfEnabled(this);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                 && ScreenOcrService.isConnected()) {
             // Recover overlays lost after the app/background was restarted.
@@ -95,7 +123,10 @@ public class OverlayLauncherActivity extends Activity {
     }
 
     private void refreshStatus() {
-        if (status == null || activateButton == null || isFinishing()) return;
+        if (status == null || activateButton == null || keepAliveButton == null || isFinishing()) return;
+        keepAliveButton.setText(KeepAliveService.isEnabled(this)
+                ? "Отключить постоянную работу в фоне"
+                : "Включить постоянную работу в фоне");
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             status.setText("Для захвата экрана требуется Android 11 или новее");
             activateButton.setText("Функция недоступна на этой версии Android");
@@ -121,6 +152,13 @@ public class OverlayLauncherActivity extends Activity {
         } else {
             status.setText("○ Служба специальных возможностей выключена");
             activateButton.setText("Включить плавающую кнопку");
+        }
+        if (KeepAliveService.isEnabled(this)) {
+            status.append(KeepAliveService.isRunning()
+                    ? "\\n● Режим постоянной работы включён"
+                    : "\\n○ Запускаем фоновую поддержку");
+        } else {
+            status.append("\\n○ Фоновая поддержка выключена");
         }
     }
 
