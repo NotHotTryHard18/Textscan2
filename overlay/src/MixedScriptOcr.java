@@ -89,7 +89,7 @@ public final class MixedScriptOcr {
             String englishCode = normalizeLatinCode(alternative);
             if (likelySameGlyphCount(core, englishCode)
                     && codeLooksPlausible(englishCode)
-                    && isSaferAlternative(replacement, englishCode)) {
+                    && isSaferAlternative(replacement, englishCode, previous)) {
                 replacement = englishCode;
             }
         }
@@ -97,11 +97,23 @@ public final class MixedScriptOcr {
         return original.substring(0, first) + replacement + original.substring(last);
     }
 
-    private static boolean isSaferAlternative(String base, String alt) {
+    private static boolean isSaferAlternative(String base, String alt, String previous) {
         if (base.equals(alt)) return false;
         if (base.matches("\\d+(?:[.,]\\d+)?")) return false;
-        // One purely Cyrillic abbreviation cannot establish script identity.
-        if (allCyrillic(base)) return alt.length() >= 3 && hasNumeralLikePattern(alt);
+        // Never replace normal Russian abbreviations without both strong
+        // visual similarity and a scientific-code context.
+        if (allCyrillic(base)) {
+            if (alt.length() >= 3 && hasNumeralLikePattern(alt)) return true;
+            if (!looksLikeCodeContext(previous) || !alt.matches("[A-Z]{2,6}")
+                    || !base.matches("[А-ЯЁ]{2,6}")) return false;
+            String shape = normalizeLatinCode(base);
+            if (!shape.matches("[A-Z]{2,6}")
+                    || shape.length() != alt.length()) return false;
+            int changes = 0;
+            for (int i = 0; i < shape.length(); i++)
+                if (shape.charAt(i) != alt.charAt(i)) changes++;
+            return changes <= 1;
+        }
         // Avoid converting any preexisting mathematical expression 11-1 to IL-1.
         if (base.matches("\\d+[+\\-/]\\d+")) return false;
         int latin = 0;
