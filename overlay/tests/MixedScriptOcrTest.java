@@ -18,6 +18,9 @@ public final class MixedScriptOcrTest {
         expect("101", MixedScriptOcr.refine("1O1", "101"));
         expect("5112", MixedScriptOcr.refine("5I12", "5112"));
         expect("1.5", MixedScriptOcr.refine("I.5", "1.5"));
+        expect("101", MixedScriptOcr.refine("lO1", "101"));
+        expect("O2", MixedScriptOcr.refine("O2", "02"));
+        expect("IL1", MixedScriptOcr.refine("IL1", "111"));
 
         // Keep preexisting correct digits even when English OCR mistakes them.
         expect("H1N1", MixedScriptOcr.refine("H1N1", "HIN1"));
