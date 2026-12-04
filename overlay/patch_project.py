@@ -52,6 +52,25 @@ if app is None:
 A = "{http://schemas.android.com/apk/res/android}"
 app.set(A + "label", "Текст с экрана")
 
+# Android 14+ requires an explicit foreground-service type for targetSdk 35.
+# The continuous notification is optional and user-initiated in the launcher.
+for permission in (
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"):
+    if not any(node.get(A + "name") == permission
+               for node in root.findall("uses-permission")):
+        root.insert(0, ET.Element("uses-permission", {A + "name": permission}))
+
+keep_alive = ET.SubElement(app, "service", {
+    A + "name": ".KeepAliveService",
+    A + "exported": "false",
+    A + "foregroundServiceType": "specialUse",
+})
+ET.SubElement(keep_alive, "property", {
+    A + "name": "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE",
+    A + "value": "User-enabled continuous floating text selection control",
+})
+
 for activity in app.findall("activity"):
     if activity.get(A + "name") == ".MainActivity":
         for filt in list(activity.findall("intent-filter")):
