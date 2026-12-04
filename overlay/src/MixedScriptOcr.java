@@ -77,6 +77,17 @@ public final class MixedScriptOcr {
         String replacement = correctNumberShape(core);
         String alternative = stripOuterPunctuation(candidate);
 
+        // If one model sees "lO1" and the independent model sees "101",
+        // trust the digit-only read ONLY for a multi-digit number. Never
+        // rewrite short chemical symbols such as O2 or codes like IL1.
+        if (core.length() >= 3
+                && core.matches("[0-9OоОIl|]{3,}")
+                && alternative.matches("[0-9]{3,}")
+                && core.length() == alternative.length()
+                && containsDigit(core)) {
+            replacement = alternative;
+        }
+
         // Do not replace words in Cyrillic prose with Latin transliteration.
         // Verify that the source is already code-like (short, uppercase, or
         // alphanumeric), and the English model produced a plausible code.
