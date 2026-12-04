@@ -1,49 +1,41 @@
 name: Build Android APK
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
-
-permissions:
-  contents: read
+  push:
+    branches: [main]
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download repository
+      - name: Download files
         uses: actions/checkout@v4
 
-      - name: Unpack Android project
-        run: |
-          unzip -oq PhotoTextAndroid.zip
-          test -f PhotoTextAndroid/settings.gradle
+      - name: Unpack project
+        run: unzip -q PhotoTextAndroid.zip
 
-      - name: Set up Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK 35
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
+      - name: Setup Android
+        uses: android-actions/setup-android@v3
 
-      - name: Set up Gradle 8.11.1
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Build debug APK
+      - name: Build APK
         working-directory: PhotoTextAndroid
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
+        run: gradle --no-daemon :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Textscan-APK
           path: PhotoTextAndroid/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
