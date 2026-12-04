@@ -44,6 +44,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Test ambiguous letter and digit handling
+        run: |
+          mkdir -p build/ocrtests
+          javac -encoding UTF-8 -d build/ocrtests overlay/src/MixedScriptOcr.java overlay/tests/MixedScriptOcrTest.java
+          java -cp build/ocrtests io.github.phototext.MixedScriptOcrTest
+
       - name: Install Android SDK 35
         run: |
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${ANDROID_HOME}" "platforms;android-35" "build-tools;35.0.0"
