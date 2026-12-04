@@ -31,6 +31,12 @@ public final class OcrEngine {
 
     private OcrEngine() {}
 
+    private static final Pattern CHOICE_LABEL =
+            Pattern.compile("^[\\s\\[()□☐]*([A-Za-zА-Яа-я0-9])\\s*[.)]\\s*(.*)$",
+                    Pattern.DOTALL);
+    private static final Pattern INFLUENZA_SUBTYPE = Pattern.compile(
+            "(?iu)(?<![\\p{L}\\p{N}])[HН]([0-9SЗЪБ])\\s*[NНМИ]([0-9Il|Л])(?=$|[^\\p{L}\\p{N}])");
+
     public static String recognize(Context context, Bitmap image, Rect selection) throws Exception {
         prepareLanguageFiles(context.getApplicationContext());
 
@@ -41,47 +47,383 @@ public final class OcrEngine {
 
         Bitmap cut = Bitmap.createBitmap(image, safe.left, safe.top,
                 safe.width(), safe.height());
-        CleanResult cleaned = null;
-        Bitmap scaled = null;
         TessBaseAPI tess = new TessBaseAPI();
         try {
-            cleaned = removeCheckboxOutlines(cut);
-            Bitmap prepared = cleaned.bitmap;
-
-            // Text close to 2+ pixels per thin stroke is more stable; avoid
-            // blowing up a large full-screen selection and using extra RAM.
-            int longest = Math.max(prepared.getWidth(), prepared.getHeight());
-            float factor = longest < 1400
-                    ? Math.min(1.7f, 1400f / Math.max(1, longest)) : 1f;
-            Bitmap working = prepared;
-            if (factor > 1.06f) {
-                scaled = Bitmap.createScaledBitmap(prepared,
-                        Math.max(1, Math.round(prepared.getWidth() * factor)),
-                        Math.max(1, Math.round(prepared.getHeight() * factor)), true);
-                working = scaled;
-            }
-
             File home = new File(context.getFilesDir(), "tesseract");
-            // Russian/English recognises both Cyrillic and Latin answers; the
-            // Belarusian model is still bundled for the photo OCR mode.
             if (!tess.init(home.getAbsolutePath(), "rus+eng")) {
                 throw new IOException("Не удалось загрузить языковые модели распознавания.");
             }
-            // PSM_SINGLE_BLOCK keeps numbered answers in order when boxes exist.
-            // Other selections retain automatic layout handling.
-            tess.setPageSegMode(cleaned.checkboxCount > 0
-                    ? TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK
-                    : TessBaseAPI.PageSegMode.PSM_AUTO);
-            tess.setImage(working);
-            String raw = tess.getUTF8Text();
-            if (raw == null) return "";
-            return formatRecognizedText(raw, cleaned.checkboxCount);
+
+            // Checkbox centers provide reliable option row positions even when
+            // Tesseract misreads their labels (d -> 9 or 4, c -> Cyrillic с).
+            ArrayList<Rect> rows = findAlignedCheckboxes(cut);
+            if (rows.size() >= 2) {
+                String reconstructed = recognizeCheckboxForm(tess, cut, rows);
+                if (!reconstructed.isEmpty()) return reconstructed;
+            }
+
+            // Ordinary prose and non-checkbox images keep the original OCR path.
+            CleanResult cleaned = removeCheckboxOutlines(cut);
+            Bitmap scaled = null;
+            try {
+                Bitmap working = cleaned.bitmap;
+                int longest = Math.max(working.getWidth(), working.getHeight());
+                float factor = longest < 1400
+                        ? Math.min(1.7f, 1400f / Math.max(1, longest)) : 1f;
+                if (factor > 1.06f) {
+                    scaled = Bitmap.createScaledBitmap(working,
+                            Math.max(1, Math.round(working.getWidth() * factor)),
+                            Math.max(1, Math.round(working.getHeight() * factor)), true);
+                    working = scaled;
+                }
+                tess.setPageSegMode(cleaned.checkboxCount > 0
+                        ? TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK
+                        : TessBaseAPI.PageSegMode.PSM_AUTO);
+                tess.setImage(working);
+                String text = tess.getUTF8Text();
+                if (text == null) return "";
+                return normalizeSubtypeCodes(formatRecognizedText(text, cleaned.checkboxCount));
+            } finally {
+                if (scaled != null && !scaled.isRecycled()) scaled.recycle();
+                if (cleaned.bitmap != cut && !cleaned.bitmap.isRecycled()) {
+                    cleaned.bitmap.recycle();
+                }
+            }
         } finally {
             tess.recycle();
-            if (scaled != null && !scaled.isRecycled()) scaled.recycle();
-            if (cleaned != null && cleaned.bitmap != cut
-                    && !cleaned.bitmap.isRecycled()) cleaned.bitmap.recycle();
             if (!cut.isRecycled()) cut.recycle();
+        }
+    }
+
+    /**
+     * Find option checkboxes in the LEFT side of the selected image.
+     * Handles empty grey contours and blue checked boxes, including
+     * high-density screens where a checkbox is about 55 pixels wide.
+     * A vertical alignment cluster is required, avoiding false positives
+     * from square-shaped characters within question text.
+     */
+    private static ArrayList<Rect> findAlignedCheckboxes(Bitmap image) {
+        ArrayList<Rect> empty = new ArrayList<>();
+        int width = image.getWidth(), height = image.getHeight();
+        if (width < 90 || height < 70
+                || (long) width * height > 5_000_000) return empty;
+        int strip = Math.min(width, Math.max(24, Math.round(width * 0.20f)));
+        int[] pixels = new int[width * height];
+        image.getPixels(pixels, 0, width, 0, 0, width, height);
+        boolean[] seen = new boolean[strip * height];
+        int[] queue = new int[strip * height];
+        ArrayList<Rect> candidates = new ArrayList<>();
+        int maxSide = Math.min(115, Math.max(78, Math.round(Math.min(width, height) * .12f)));
+
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < strip; x++) {
+                int origin = y * strip + x;
+                if (seen[origin]) continue;
+                seen[origin] = true;
+                if (!dark(pixels[y * width + x])) continue;
+                int first = 0, last = 1;
+                queue[0] = origin;
+                int minX = x, maxX = x, minY = y, maxY = y;
+                int blueCount = 0, darkCount = 0;
+
+                while (first < last) {
+                    int position = queue[first++];
+                    int px = position % strip;
+                    int py = position / strip;
+                    int color = pixels[py * width + px];
+                    darkCount++;
+                    if (Color.blue(color) > Color.red(color) + 50
+                            && Color.blue(color) > Color.green(color) + 30) {
+                        blueCount++;
+                    }
+                    minX = Math.min(minX, px);
+                    maxX = Math.max(maxX, px);
+                    minY = Math.min(minY, py);
+                    maxY = Math.max(maxY, py);
+
+                    for (int ny = Math.max(0, py - 1);
+                         ny <= Math.min(height - 1, py + 1); ny++) {
+                        for (int nx = Math.max(0, px - 1);
+                             nx <= Math.min(strip - 1, px + 1); nx++) {
+                            int next = ny * strip + nx;
+                            if (seen[next]) continue;
+                            seen[next] = true;
+                            if (dark(pixels[ny * width + nx])) queue[last++] = next;
+                        }
+                    }
+                }
+
+                int bw = maxX - minX + 1, bh = maxY - minY + 1;
+                if (bw < 14 || bh < 14 || bw > maxSide || bh > maxSide
+                        || Math.abs(bw - bh) > Math.max(4, (int) (bw * .24f))) {
+                    continue;
+                }
+                float fill = darkCount / (float) (bw * bh);
+                if (fill < .11f || fill > .95f) continue;
+                boolean coloredCheckbox = blueCount > bw * bh * .17f;
+                int center = pixels[((minY + maxY) / 2) * width
+                        + ((minX + maxX) / 2)];
+                if (!coloredCheckbox && (fill > .52f || gray(center) < 200)) {
+                    continue;
+                }
+                if (!hasSquareBorder(pixels, width, minX, minY, maxX, maxY)) {
+                    continue;
+                }
+                candidates.add(new Rect(minX, minY, maxX + 1, maxY + 1));
+            }
+        }
+
+        if (candidates.size() < 2) return empty;
+        // Choose the most populated common left edge, not an isolated
+        // dark glyph in the option text or in the question heading.
+        int bestSize = 0;
+        int bestX = -1;
+        for (Rect test : candidates) {
+            int count = 0;
+            int tolerance = Math.max(8, test.width() / 3);
+            for (Rect candidate : candidates) {
+                if (Math.abs(candidate.left - test.left) <= tolerance
+                        && Math.abs(candidate.width() - test.width())
+                        <= Math.max(8, test.width() / 3)) count++;
+            }
+            if (count > bestSize) {
+                bestSize = count;
+                bestX = test.left;
+            }
+        }
+        if (bestSize < 2) return empty;
+        for (Rect candidate : candidates) {
+            if (Math.abs(candidate.left - bestX) <= Math.max(9, candidate.width() / 3)) {
+                empty.add(candidate);
+            }
+        }
+        java.util.Collections.sort(empty,
+                (a, b) -> Integer.compare(a.centerY(), b.centerY()));
+        // Merge duplicate detections in the same visual row, if any.
+        for (int i = empty.size() - 1; i > 0; i--) {
+            if (Math.abs(empty.get(i).centerY() - empty.get(i - 1).centerY())
+                    < Math.max(10, empty.get(i).height() * .6f)) {
+                empty.remove(i);
+            }
+        }
+        return empty;
+    }
+
+    private static boolean hasSquareBorder(int[] pixels, int width,
+                                           int left, int top, int right, int bottom) {
+        int bw = right - left + 1, bh = bottom - top + 1;
+        int[] counts = new int[4];
+        for (int x = left; x <= right; x++) {
+            if (dark(pixels[top * width + x])) counts[0]++;
+            if (dark(pixels[bottom * width + x])) counts[1]++;
+        }
+        for (int y = top; y <= bottom; y++) {
+            if (dark(pixels[y * width + left])) counts[2]++;
+            if (dark(pixels[y * width + right])) counts[3]++;
+        }
+        int strong = 0;
+        if (counts[0] >= bw * .53f) strong++;
+        if (counts[1] >= bw * .53f) strong++;
+        if (counts[2] >= bh * .53f) strong++;
+        if (counts[3] >= bh * .53f) strong++;
+        return strong >= 3;
+    }
+
+    private static final class Choice {
+        String text;
+        int label = -1;
+        boolean alphabetic;
+        boolean numeric;
+    }
+
+    private static String recognizeCheckboxForm(
+            TessBaseAPI tess, Bitmap image, ArrayList<Rect> boxes) {
+        int width = image.getWidth(), height = image.getHeight();
+        Rect firstBox = boxes.get(0);
+        int firstCenter = firstBox.centerY();
+        int nextCenter = boxes.get(1).centerY();
+        int gap = Math.max(firstBox.height(), nextCenter - firstCenter);
+        int firstRowTop = Math.max(0, firstCenter - gap / 2);
+        int headerBottom = Math.max(0, firstRowTop - Math.max(3, firstBox.height() / 10));
+
+        String heading = "";
+        if (headerBottom > 25) {
+            heading = readRegion(tess, image, 0, 0, width,
+                    headerBottom, TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK);
+            heading = joinWrappedLines(heading);
+        }
+
+        ArrayList<Choice> choices = new ArrayList<>();
+        int alphaVotes = 0, numericVotes = 0;
+        for (int i = 0; i < boxes.size(); i++) {
+            Rect box = boxes.get(i);
+            int top = i == 0 ? firstRowTop
+                    : (boxes.get(i - 1).centerY() + box.centerY()) / 2;
+            int bottom;
+            if (i < boxes.size() - 1) {
+                bottom = (box.centerY() + boxes.get(i + 1).centerY()) / 2;
+            } else {
+                int lastGap = i == 0 ? gap
+                        : box.centerY() - boxes.get(i - 1).centerY();
+                bottom = Math.min(height, box.centerY() + Math.max(box.height(),
+                        (int) (lastGap * .75f)));
+            }
+            int left = Math.min(width - 1, box.right + Math.max(4, box.width() / 9));
+            String line = readRegion(tess, image, left,
+                    Math.max(0, top), width, Math.min(height, bottom),
+                    TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK);
+            Choice choice = new Choice();
+            line = joinWrappedLines(line);
+            Matcher marker = CHOICE_LABEL.matcher(line);
+            if (marker.matches()) {
+                int alphabetic = alphabetLabel(marker.group(1).charAt(0));
+                char character = marker.group(1).charAt(0);
+                if (alphabetic >= 0) {
+                    choice.alphabetic = true;
+                    choice.label = alphabetic;
+                    alphaVotes++;
+                } else if (character >= '0' && character <= '9') {
+                    choice.numeric = true;
+                    choice.label = character - '0';
+                    numericVotes++;
+                }
+                if (choice.alphabetic || choice.numeric) {
+                    line = marker.group(2).trim();
+                }
+            }
+            choice.text = normalizeSubtypeCodes(line);
+            choices.add(choice);
+        }
+
+        if (choices.isEmpty()) return "";
+        boolean alphabetic = alphaVotes >= 2 && alphaVotes >= numericVotes;
+        boolean numeric = !alphabetic && numericVotes >= 2;
+
+        // Infer the first index using all unambiguous OCR labels. For example,
+        // d. can be read as "9." but the surrounding a,b,c,e anchors recover d.
+        int start = alphabetic ? likelyOffset(choices, true)
+                : numeric ? likelyOffset(choices, false) : 0;
+        StringBuilder result = new StringBuilder();
+        if (!heading.isEmpty()) result.append(heading).append("\n\n");
+        for (int i = 0; i < choices.size(); i++) {
+            Choice choice = choices.get(i);
+            String label;
+            if (alphabetic && start + i >= 0 && start + i < 26) {
+                label = String.valueOf((char) ('a' + start + i));
+            } else if (numeric) {
+                label = String.valueOf(start + i);
+            } else if (choice.alphabetic) {
+                label = String.valueOf((char) ('a' + choice.label));
+            } else if (choice.numeric) {
+                label = String.valueOf(choice.label);
+            } else {
+                // OCR may miss a label, but row boundaries still preserve the text.
+                label = "";
+            }
+            if (i > 0) result.append('\n');
+            if (!label.isEmpty()) result.append(label).append(".\n");
+            result.append(choice.text);
+        }
+        return result.toString().trim();
+    }
+
+    private static int likelyOffset(ArrayList<Choice> choices, boolean alphabetic) {
+        java.util.HashMap<Integer, Integer> votes = new java.util.HashMap<>();
+        for (int i = 0; i < choices.size(); i++) {
+            Choice item = choices.get(i);
+            if ((alphabetic && item.alphabetic) || (!alphabetic && item.numeric)) {
+                int offset = item.label - i;
+                Integer current = votes.get(offset);
+                votes.put(offset, (current == null ? 0 : current) + 1);
+            }
+        }
+        int best = alphabetic ? 0 : 1, count = -1;
+        for (java.util.Map.Entry<Integer, Integer> entry : votes.entrySet()) {
+            if (entry.getValue() > count || (entry.getValue() == count
+                    && Math.abs(entry.getKey()) < Math.abs(best))) {
+                best = entry.getKey();
+                count = entry.getValue();
+            }
+        }
+        return best;
+    }
+
+    /** Alphabetical MCQ markers often look like Cyrillic characters. */
+    private static int alphabetLabel(char ch) {
+        if (ch >= 'a' && ch <= 'z') return ch - 'a';
+        if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+        switch (ch) {
+            case 'а': case 'А': return 0;
+            case 'в': case 'В': return 1;
+            case 'с': case 'С': return 2;
+            case 'д': case 'Д': return 3;
+            case 'е': case 'Е': return 4;
+            default: return -1;
+        }
+    }
+
+    /** Crop each answer independently so checkbox glyphs never reach OCR. */
+    private static String readRegion(TessBaseAPI tess, Bitmap image,
+                                     int left, int top, int right, int bottom, int mode) {
+        if (right - left < 12 || bottom - top < 12) return "";
+        Bitmap region = Bitmap.createBitmap(image, left, top, right - left, bottom - top);
+        Bitmap scaled = null;
+        try {
+            int maxDimension = Math.max(region.getWidth(), region.getHeight());
+            Bitmap prepared = region;
+            if (maxDimension < 1400) {
+                float factor = Math.min(1.8f, 1400f / Math.max(1, maxDimension));
+                if (factor > 1.08f) {
+                    scaled = Bitmap.createScaledBitmap(region,
+                            Math.max(1, Math.round(region.getWidth() * factor)),
+                            Math.max(1, Math.round(region.getHeight() * factor)), true);
+                    prepared = scaled;
+                }
+            }
+            tess.setPageSegMode(mode);
+            tess.setImage(prepared);
+            String result = tess.getUTF8Text();
+            tess.clear();
+            return result == null ? "" : result;
+        } finally {
+            if (scaled != null) scaled.recycle();
+            region.recycle();
+        }
+    }
+
+    /** Keep one answer together, even when its visual text wraps over lines. */
+    private static String joinWrappedLines(String text) {
+        if (text == null) return "";
+        return text.replace('\r', '\n').replace('\u00A0', ' ')
+                .replaceAll("(?<=\\p{L})-\\s*\\n\\s*(?=\\p{L})", "")
+                .replaceAll("\\s*\\n\\s*", " ")
+                .replaceAll("[\\t ]+", " ").trim();
+    }
+
+    /**
+     * Normalize only tightly shaped influenza-style HxNy notations.
+     * This is not a dictionary of quiz answers; it converts OCR confusables
+     * such as Н5М1 or HSN1 to their Latin alphanumeric representation.
+     */
+    private static String normalizeSubtypeCodes(String input) {
+        Matcher found = INFLUENZA_SUBTYPE.matcher(input);
+        StringBuffer output = new StringBuffer();
+        while (found.find()) {
+            char x = found.group(1).charAt(0), y = found.group(2).charAt(0);
+            String subtype = "H" + subtypeDigit(x) + "N" + subtypeDigit(y);
+            found.appendReplacement(output, Matcher.quoteReplacement(subtype));
+        }
+        found.appendTail(output);
+        return output.toString().replaceAll("(?iu)\\b(род)\\s*([СC])(?=$|\\W)", "$1 $2");
+    }
+
+    private static char subtypeDigit(char ch) {
+        switch (ch) {
+            case 's': case 'S': case 'Ъ': case 'ъ': return '5';
+            case 'З': case 'з': return '3';
+            case 'Б': case 'б': return '6';
+            case 'I': case 'l': case '|': case 'Л': case 'л': return '1';
+            default: return ch;
         }
     }
 
